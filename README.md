@@ -86,12 +86,12 @@ Both are remembered in the `cache` folder.
 
 ## Using it
 
-1. Join a voice channel and run `/join`.
+1. Join a voice channel and run `/join`, or ping the bot (`@Spotify Bot`).
 2. In Spotify, open the device picker and choose **Discord Bot**. Or run `/play <song>`.
 
 | Command | What it does |
 | --- | --- |
-| `/join` | Join your voice channel |
+| `/join`, or pinging the bot | Join your voice channel |
 | `/leave` | Leave and pause |
 | `/play <query>` | Play a song by name, or a Spotify link to a track, album, playlist or artist |
 | `/queue <query>` | Add a song to the queue |
@@ -100,7 +100,31 @@ Both are remembered in the `cache` folder.
 | `/volume <0-100>` | Set the Spotify volume |
 | `/nowplaying` | Show the current track |
 
-The bot leaves by itself one minute after the last person leaves the channel.
+The bot leaves by itself one minute after the last person leaves the channel. If it is killed
+or crashes and is started again within five minutes, it goes back to the channel it was in.
+
+## Running it in the background
+
+`npm start` runs the bot in a window that has to stay open. To have it start by itself, without a
+window, every time you sign in to Windows:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\startup.ps1
+```
+
+Its output then goes to `logs\bot.log`. `scripts\stop.cmd` stops it, and running the first
+command again with `-Remove` takes it out of Windows startup.
+
+With `ON_DEMAND=on` in `.env`, only the Discord side keeps running. The Spotify player starts when
+someone uses `/join` or `/play` or pings the bot from a voice channel, and stops a minute after
+the bot leaves. The speaker is not visible in the Spotify app while it is stopped. Pair the
+speaker (step 5 of the setup) after a first `/join`.
+
+## Activity data
+
+The bot records what it plays, who listens, the commands people give and how well it is running,
+as CSV tables in the `data` folder, ready for Power BI or Excel. [DATA.md](DATA.md) describes
+every table and column and how to load them. Set `ANALYTICS=off` in `.env` to record nothing.
 
 ## Good to know
 
@@ -112,6 +136,8 @@ The bot leaves by itself one minute after the last person leaves the channel.
   the mixer: that silences the bot as well (the bot unmutes it when it notices).
 - Anyone in the server can use the commands unless you set `ALLOWED_USER_IDS` in `.env`.
 - The `cache` folder and `.env` hold your logins and keys. Do not share them.
+- The `data` folder holds the Discord names and listening history of the people in your server.
+  It stays on your PC; treat it as their information.
 - To use a different Spotify account, stop the bot and run
   `soloist\soloist.exe -n "Discord Bot" --data-dir cache\soloist\data --pair`, then delete
   `cache\spotify-api-token.json` and start the bot again.

@@ -23,6 +23,8 @@ export const config = {
   deviceName: env('DEVICE_NAME', 'Discord Bot'),
   // Only used the first time the speaker is set up; after that Spotify remembers the volume.
   initialVolume: intInRange('INITIAL_VOLUME', 100, 0, 100),
+  // "on": the Spotify player only runs while the bot is in a voice channel.
+  onDemand: ['on', 'true', 'yes', '1'].includes(env('ON_DEMAND', 'off').toLowerCase()),
   // Whether the music should also be heard on the PC running the bot.
   localSound: ['on', 'true', 'yes', '1'].includes(env('LOCAL_SOUND', 'off').toLowerCase()),
   // Spotify's official headless player, and the helper that records its sound.
@@ -38,6 +40,9 @@ export const config = {
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean),
+  // Activity log for reporting (CSV tables). "off" records nothing.
+  analytics: !['off', 'false', 'no', '0'].includes(env('ANALYTICS', 'on').toLowerCase()),
+  dataDir: env('DATA_DIR', path.join(ROOT, 'data')),
   cacheDir: path.join(ROOT, 'cache'),
   tokenFile: path.join(ROOT, 'cache', 'spotify-api-token.json'),
 };

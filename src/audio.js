@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createInterface } from 'node:readline';
@@ -27,11 +27,16 @@ const INAUDIBLE_LOCAL_VOLUME = '0.0001';
 // Soloist's exit code when its build is more than 90 days old.
 const EXIT_BUILD_EXPIRED = 10;
 
+const emptyStats = () => ({ packets: 0, droppedBytes: 0, stops: 0, peak: 0, sumSquares: 0, samples: 0, maxQueueBytes: 0 });
+
 /**
  * Runs Spotify Soloist (Spotify's official headless Spotify Connect player) and
  * exposes what it plays as a Discord audio player.
  *
  *   Soloist -> Windows audio -> capture helper (that process only) -> Opus -> AudioPlayer
+ *
+ * With ON_DEMAND on, Soloist only runs between `wake()` and `sleep()`; the
+ * speaker is not visible in Spotify the rest of the time.
  *
  * Soloist can only play to a sound device, so a small helper program records
  * the sound of the Soloist process and writes it to its stdout as 48 kHz PCM.
@@ -40,7 +45,11 @@ const EXIT_BUILD_EXPIRED = 10;
  * inaudible level on this PC (unless LOCAL_SOUND is on) and makes up for that
  * in the captured audio.
  *
- * Emits `track` (description) when a track starts playing.
+ * Emits:
+ *   `track` (description)  a different track was loaded
+ *   `soloist` (message)    an event from Soloist's local control interface
+ *   `stopped`              Soloist is no longer running
+ *   `lifecycle` (component, event, severity, detail, code)  starts, exits and errors
  */
 export class SpotifyAudio extends EventEmitter {
   #config;
@@ -53,6 +62,13 @@ export class SpotifyAudio extends EventEmitter {
   #primed = false;
   #stopping = false;
   #quickExits = 0;
+  #events = null;
+  #awake = false; // whether Soloist is meant to be running
+  #ready = Promise.resolve(); // settles once Soloist has signed in to Spotify
+  #signedIn = () => {};
+  #dying = Promise.resolve(); // settles once a stopped Soloist is really gone
+  #trackUri = '';
+  #stats = emptyStats();
 
   constructor(config) {
     super();
@@ -65,11 +81,15 @@ export class SpotifyAudio extends EventEmitter {
         maxMissedFrames: 25,
       },
     });
-    this.player.on('error', (error) => console.error('[audio] player error:', error.message));
+    this.player.on('error', (error) => {
+      console.error('[audio] player error:', error.message);
+      this.emit('lifecycle', 'audio', 'player_error', 'error', error.message);
+    });
     this.player.on(AudioPlayerStatus.Playing, () => console.log('[audio] Spotify audio is flowing.'));
     // Spotify paused or stopped: the old stream is gone, so wait on a fresh one.
     this.player.on(AudioPlayerStatus.Idle, () => {
       console.log('[audio] Spotify audio stopped.');
+      this.#stats.stops++;
       this.#attachStream();
     });
   }
@@ -85,13 +105,73 @@ export class SpotifyAudio extends EventEmitter {
     mkdirSync(this.#config.soloistCacheDir, { recursive: true });
     this.#stopLeftoverSoloist();
     this.#attachStream();
-    this.#startSoloist();
+    if (!this.#config.onDemand) this.wake();
+  }
+
+  /** Whether the Spotify player is running (always, unless ON_DEMAND is on). */
+  get awake() {
+    return this.#awake;
+  }
+
+  /**
+   * Start the Spotify player if it is not running. The promise settles once it
+   * has signed in to Spotify, or after 15 seconds whatever happened.
+   */
+  wake() {
+    if (this.#stopping || this.#awake) return this.#ready;
+    this.#awake = true;
+    this.#ready = new Promise((resolve) => {
+      this.#signedIn = resolve;
+      setTimeout(resolve, 15_000);
+    });
+    if (this.#config.onDemand) console.log('[soloist] Starting the Spotify player.');
+    this.#dying.then(() => {
+      if (this.#awake && !this.#stopping) this.#startSoloist();
+    });
+    return this.#ready;
+  }
+
+  /** Stop the Spotify player until the next `wake()`. */
+  sleep() {
+    if (!this.#awake || this.#stopping) return;
+    this.#awake = false;
+    console.log('[soloist] Nobody is listening: the Spotify player is off until it is needed again.');
+    const soloist = this.#soloist;
+    if (soloist && soloist.exitCode === null) {
+      this.#dying = new Promise((resolve) => soloist.once('close', resolve));
+    }
+    this.#halt();
   }
 
   stop() {
     this.#stopping = true;
-    this.#capture?.kill();
+    this.#halt();
+  }
+
+  #halt() {
+    this.#events?.close();
+    const capture = this.#capture;
+    this.#capture = null;
+    capture?.kill();
     this.#soloist?.kill();
+  }
+
+  /** Soloist's version line, or '' if it cannot be run. */
+  soloistVersion() {
+    try {
+      return execFileSync(this.#config.soloistPath, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+        .split(/\r?\n/)[0]
+        .trim();
+    } catch {
+      return '';
+    }
+  }
+
+  /** Audio figures since the last call: packets sent, audio dropped, loudness. */
+  takeStats() {
+    const stats = this.#stats;
+    this.#stats = emptyStats();
+    return stats;
   }
 
   /**
@@ -156,8 +236,19 @@ export class SpotifyAudio extends EventEmitter {
     }
     let offset = 0;
     while (this.#wanted && this.#pcm.length - offset >= PACKET_BYTES) {
-      const packet = this.#encoder.encode(this.#pcm.subarray(offset, offset + PACKET_BYTES));
+      const pcm = this.#pcm.subarray(offset, offset + PACKET_BYTES);
+      const packet = this.#encoder.encode(pcm);
       offset += PACKET_BYTES;
+      // Loudness, from the left channel of every other sample: plenty for a level meter.
+      const stats = this.#stats;
+      for (let i = 0; i < PACKET_BYTES; i += 8) {
+        const sample = pcm.readInt16LE(i);
+        const size = sample < 0 ? -sample : sample;
+        if (size > stats.peak) stats.peak = size;
+        stats.sumSquares += sample * sample;
+      }
+      stats.samples += PACKET_BYTES / 8;
+      stats.packets++;
       this.#wanted = this.#stream.push(packet);
     }
     if (offset > 0) this.#pcm = this.#pcm.subarray(offset);
@@ -165,6 +256,8 @@ export class SpotifyAudio extends EventEmitter {
 
   #startSoloist() {
     const startedAt = Date.now();
+    // Soloist writes the port of its control interface here; drop the one from the last run.
+    for (const name of ['ws.port', 'ws.addr']) rmSync(path.join(this.#config.soloistDataDir, name), { force: true });
     const child = spawn(
       this.#config.soloistPath,
       [
@@ -173,6 +266,8 @@ export class SpotifyAudio extends EventEmitter {
         '--cache-dir', this.#config.soloistCacheDir,
         '--cache-size', '200',
         '--initial-volume', String(this.#config.initialVolume),
+        // Local control interface on a free port: the source of playback events.
+        '--ws', '127.0.0.1:0',
       ],
       { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
@@ -183,6 +278,7 @@ export class SpotifyAudio extends EventEmitter {
       const text = line.replace(/^\d{4}-\d\d-\d\d [\d:.]+: /, '');
       if (!text.trim()) return;
       console.log(`[soloist] ${text}`);
+      if (text.startsWith('logged in as')) this.#signedIn();
       if (text.startsWith('waiting for login')) {
         console.log(
           `\n[soloist] One-time pairing: open the Spotify app on the same network as this PC, ` +
@@ -192,18 +288,33 @@ export class SpotifyAudio extends EventEmitter {
       if (/api key/i.test(text) && /missing|invalid|not set|no /i.test(text)) {
         console.log(`[soloist] Save your Soloist API key with:  "${this.#config.soloistPath}" setup-api-key --data-dir "${this.#config.soloistDataDir}"`);
       }
-      const playing = text.match(/^playing \S+ "(.+)" by "(.+)" \[/);
+      // Only needed while the control interface is not connected.
+      const playing = !this.#events && text.match(/^playing \S+ "(.+)" by "(.+)" \[/);
       if (playing) this.emit('track', `${playing[1]} by ${playing[2]}`);
     };
     createInterface({ input: child.stdout }).on('line', onLine);
     createInterface({ input: child.stderr }).on('line', onLine);
 
-    child.on('spawn', () => this.#startCapture(child));
-    child.on('error', (error) => console.error('[soloist] failed to start:', error.message));
+    child.on('spawn', () => {
+      this.emit('lifecycle', 'soloist', 'started', 'info', `process ${child.pid}`);
+      this.#startCapture(child);
+      this.#connectEvents(child);
+    });
+    child.on('error', (error) => {
+      console.error('[soloist] failed to start:', error.message);
+      this.emit('lifecycle', 'soloist', 'start_failed', 'error', error.message);
+    });
     child.on('close', (code) => {
       if (this.#soloist !== child) return;
       this.#capture?.kill();
+      this.#trackUri = '';
+      this.emit('stopped');
       if (this.#stopping) return;
+      if (!this.#awake) {
+        this.emit('lifecycle', 'soloist', 'stopped', 'info', 'nobody listening');
+        return;
+      }
+      this.emit('lifecycle', 'soloist', code === EXIT_BUILD_EXPIRED ? 'build_expired' : 'exited', 'error', '', code ?? '');
 
       if (code === EXIT_BUILD_EXPIRED) {
         console.error(
@@ -216,8 +327,51 @@ export class SpotifyAudio extends EventEmitter {
       const delay = Math.min(60_000, 2_000 * 2 ** Math.min(this.#quickExits, 5));
       console.error(`[soloist] exited (code ${code}); restarting in ${delay / 1000}s.`);
       setTimeout(() => {
-        if (!this.#stopping) this.#startSoloist();
+        if (!this.#stopping && this.#awake && this.#soloist === child) this.#startSoloist();
       }, delay);
+    });
+  }
+
+  /** Follow Soloist's control interface, which reports every change in playback. */
+  #connectEvents(soloist, attempt = 0) {
+    if (this.#stopping || this.#soloist !== soloist || soloist.exitCode !== null) return;
+    let port = 0;
+    try {
+      port = Number.parseInt(readFileSync(path.join(this.#config.soloistDataDir, 'ws.port'), 'utf8'), 10);
+    } catch {
+      // Not written yet.
+    }
+    if (!port) {
+      if (attempt === 30) console.error('[soloist] The control interface did not start; playback details will be missing.');
+      setTimeout(() => this.#connectEvents(soloist, attempt + 1), 1_000);
+      return;
+    }
+    const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+    socket.addEventListener('open', () => {
+      this.#events = socket;
+    });
+    socket.addEventListener('message', (event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (message.type === 'auth_state' && message.logged_in) this.#signedIn();
+      const item = message.type === 'track_changed' || message.type === 'playback_state' ? message.item : null;
+      if (item?.uri && item.uri !== this.#trackUri) {
+        this.#trackUri = item.uri;
+        const info = item.decorations ?? {};
+        const artists = (info.creators ?? []).map((creator) => creator.entity?.decorations?.identity?.name).filter(Boolean);
+        const name = info.identity?.name ?? 'Spotify';
+        this.emit('track', artists.length ? `${name} by ${artists.join(', ')}` : name);
+      }
+      this.emit('soloist', message);
+    });
+    socket.addEventListener('error', () => {});
+    socket.addEventListener('close', () => {
+      if (this.#events === socket) this.#events = null;
+      setTimeout(() => this.#connectEvents(soloist), 2_000);
     });
   }
 
@@ -237,17 +391,26 @@ export class SpotifyAudio extends EventEmitter {
     child.stdout.on('data', (chunk) => {
       if (this.#capture !== child) return;
       this.#pcm = this.#pcm.length ? Buffer.concat([this.#pcm, chunk]) : chunk;
+      if (this.#pcm.length > this.#stats.maxQueueBytes) this.#stats.maxQueueBytes = this.#pcm.length;
       if (this.#pcm.length > MAX_QUEUE_BYTES) {
         // Fell behind: skip ahead, staying on a sample-frame boundary.
-        const drop = this.#pcm.length - PRIME_BYTES;
-        this.#pcm = this.#pcm.subarray(drop - (drop % BYTES_PER_FRAME));
+        let drop = this.#pcm.length - PRIME_BYTES;
+        drop -= drop % BYTES_PER_FRAME;
+        this.#stats.droppedBytes += drop;
+        this.#pcm = this.#pcm.subarray(drop);
       }
       this.#pump();
     });
     createInterface({ input: child.stderr }).on('line', (line) => console.log(`[capture] ${line}`));
-    child.on('error', (error) => console.error('[capture] failed to start:', error.message));
+    child.on('spawn', () => this.emit('lifecycle', 'capture', 'started', 'info', `process ${child.pid}`));
+    child.on('error', (error) => {
+      console.error('[capture] failed to start:', error.message);
+      this.emit('lifecycle', 'capture', 'start_failed', 'error', error.message);
+    });
     child.on('close', (code) => {
       if (this.#stopping || this.#capture !== child) return;
+      // Expected when Soloist itself stopped; an error otherwise.
+      if (soloist.exitCode === null) this.emit('lifecycle', 'capture', 'exited', 'error', '', code ?? '');
       console.error(`[capture] exited (code ${code}); restarting in 2s.`);
       setTimeout(() => this.#startCapture(soloist), 2_000);
     });

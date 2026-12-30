@@ -208,7 +208,7 @@ export class SpotifyApi {
 
   /** ID of the bot's Connect device. It can take a few seconds to register after start. */
   async #deviceId() {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const data = await this.#request('GET', '/me/player/devices');
       const device = data?.devices?.find((d) => d.name === this.#deviceName);
       if (device) return device.id;
@@ -219,8 +219,16 @@ export class SpotifyApi {
     );
   }
 
-  /** Turn a Spotify link, URI or search text into something playable. */
-  async #resolve(input, { tracksOnly = false } = {}) {
+  /** Read-only Web API request, for looking up details of tracks, albums and so on. */
+  get(path, query) {
+    return this.#request('GET', path, { query });
+  }
+
+  /**
+   * Turn a Spotify link, URI or search text into something playable:
+   * `{ uri, single, label }`, where `single` is false for albums and playlists.
+   */
+  async resolve(input, { tracksOnly = false } = {}) {
     const link =
       input.match(/open\.spotify\.com\/(?:intl-[\w-]+\/)?(track|album|playlist|artist|episode|show)\/([A-Za-z0-9]+)/) ||
       input.match(/^spotify:(track|album|playlist|artist|episode|show):([A-Za-z0-9]+)$/);
@@ -243,21 +251,24 @@ export class SpotifyApi {
     return { uri: track.uri, single: true, label: describeTrack(track) };
   }
 
-  async play(input) {
-    const item = await this.#resolve(input);
+  /** Play something returned by `resolve`. */
+  async play(item) {
     await this.#request('PUT', '/me/player/play', {
       query: { device_id: await this.#deviceId() },
       body: item.single ? { uris: [item.uri] } : { context_uri: item.uri },
     });
-    return item.label;
   }
 
-  async queue(input) {
-    const item = await this.#resolve(input, { tracksOnly: true });
+  /** Queue a track returned by `resolve`. */
+  async queue(item) {
     await this.#request('POST', '/me/player/queue', {
       query: { uri: item.uri, device_id: await this.#deviceId() },
     });
-    return item.label;
+  }
+
+  /** Make the bot the device the account plays on, without starting playback. */
+  async select() {
+    await this.#request('PUT', '/me/player', { body: { device_ids: [await this.#deviceId()], play: false } });
   }
 
   async resume() {
